@@ -6,6 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use sequoia_directories::{Component, Home};
 use tempfile::{NamedTempFile, TempPath};
 
 mod imports;
@@ -86,6 +87,27 @@ impl Sq{
             return Err(command_error(&output));
         }
         Ok(output)
+    }
+
+    pub fn version(&self)-> String{
+        // This check also reports older sq versions that cannot run Sigil's CLI commands.
+        let Ok(output) = Command::new(&self.program).arg("version").stdin(Stdio::null()).output() else{
+            return String::new();
+        };
+        if !output.status.success(){
+            return String::new();
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        stdout.lines().chain(stderr.lines()).find_map(|line| {
+            line.strip_prefix("sq ")?.split_whitespace().next()
+        }).unwrap_or_default().to_owned()
+    }
+
+    pub fn store_paths(&self)-> Result<(String, String)>{
+        let listing = self.path_listing()?;
+        let path = |section| path_from_listing(&listing, section).unwrap_or_default().to_owned();
+        Ok((path("key store"), path("certificate store")))
     }
 
     fn command_output(&self, args: &[&str], input: Option<&[u8]>, password: Option<&str>)-> Result<Output>{
@@ -568,31 +590,44 @@ impl Sq{
         Ok(Some(()))
     }
 
-    pub fn copy_recovery_revocation(&self, filename: &str, output: &Path)-> Result<()>{
+    pub fn copy_recovery_revocation(&self, fingerprint: &str, output: &Path)-> Result<()>{
+        if !is_fingerprint(OsStr::new(fingerprint)){
+            return Err("A full key fingerprint is required to save an emergency revocation file.".into());
+        }
         let home = self.configured_path("home directory")?;
-        let default_home = std::env::var_os("HOME").map(PathBuf::from);
-        let data = if default_home.as_ref()==Some(&home){
-            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute())
-                .unwrap_or_else(|| home.join(".local/share")).join("sequoia")
-        }else{
-            home.join("data")
-        };
-        let source = data.join("revocation-certificates").join(filename);
+        if !home.is_absolute(){
+            return Err("Could not locate the active Sequoia home directory.".into());
+        }
+        let home = Home::new(home).map_err(|error| format!("Could not open the Sequoia home directory: {error}"))?;
+        let source = home.data_dir(Component::Other("revocation-certificates".into()))
+            .join(format!("{}-revocation.pgp", fingerprint.to_ascii_uppercase()));
         fs::copy(&source, output).map_err(|error| {
-            format!("Could not copy sq's recovery revocation from {}: {error}", source.display())
+            if error.kind()==std::io::ErrorKind::NotFound && !source.exists(){
+                format!("No emergency revocation file was found for this key in {}.", source.display())
+            }else{
+                format!("Could not copy the emergency revocation file from {}: {error}", source.display())
+            }
         })?;
         Ok(())
     }
 
-    fn configured_path(&self, section: &str)-> Result<PathBuf>{
+    fn path_listing(&self)-> Result<String>{
         let paths = self.run(&["config", "inspect", "paths"], None, None)?;
-        let listing = String::from_utf8_lossy(&paths.stdout);
-        let heading = format!(" - {section}\n   - ");
-        let path = listing.split_once(&heading).and_then(|(_, tail)| tail.lines().next())
-            .filter(|path| !path.is_empty() && !path.contains('\u{fffd}'))
-            .ok_or_else(|| format!("Could not locate the Sequoia {section}."))?;
-        Ok(PathBuf::from(path))
+        Ok(String::from_utf8_lossy(&paths.stdout).into_owned())
     }
+
+    fn configured_path(&self, section: &str)-> Result<PathBuf>{
+        path_from_listing(&self.path_listing()?, section).map(PathBuf::from)
+            .ok_or_else(|| format!("Could not locate the Sequoia {section}."))
+    }
+}
+
+fn path_from_listing<'a>(listing: &'a str, section: &str)-> Option<&'a str>{
+    let heading = format!(" - {section}");
+    let mut lines = listing.lines();
+    lines.find(|line| *line==heading).and_then(|_| lines.next())
+        .and_then(|line| line.strip_prefix("   - "))
+        .filter(|path| !path.is_empty() && !path.contains('\u{fffd}'))
 }
 
 fn parse_local_links(listing: &str, fingerprint: &str)-> Result<Vec<LocalLink>>{
@@ -668,6 +703,17 @@ fn sq_program()-> PathBuf{
             return bundled;
         }
     }
+    #[cfg(windows)]
+    {
+        if let Ok(executable) = std::env::current_exe(){
+            let bundled = executable.with_file_name("sq.exe");
+            if bundled.is_file(){
+                return bundled;
+            }
+        }
+        return PathBuf::from("sq.exe");
+    }
+    #[cfg(not(windows))]
     PathBuf::from("sq")
 }
 
@@ -1066,7 +1112,8 @@ mod tests{
         let original = temp.path().join("original.bin");
         let ciphertext = temp.path().join("encrypted.pgp");
         let recovered = temp.path().join("recovered.bin");
-        fs::write(&original, [0, 1, 255, 128, 42]).unwrap();
+        let file_contents = [0, 1, 255, 128, 42];
+        fs::write(&original, file_contents).unwrap();
         save(&ciphertext, false, |output| {
             alice.encrypt(&recipient, Some(&original), None, Some(output), None)?;
             Ok(())
@@ -1109,23 +1156,31 @@ mod tests{
         save_if_ready(&backup, false, |output| {
             bob.backup(&bob_key.fingerprint, "bob-test-password", "backup-password", output)
         }).unwrap().unwrap();
-        restore.run(&["key", "import", "--", path_text(&backup).unwrap()], None, None).unwrap();
-        assert!(restore.run(&["decrypt"], Some(&encrypted), Some("bob-test-password")).is_err());
-        let restored = restore.run(&["decrypt"], Some(&encrypted), Some("backup-password")).unwrap();
-        assert_eq!(restored.stdout, plaintext);
+        let preview = restore.preview_import_file(&backup, ImportKind::SecretKey).unwrap();
+        assert!(preview.includes_secrets && preview.summary.contains(&bob_key.fingerprint));
+        assert!(restore.private_keys().unwrap().is_empty());
+        restore.import_preview(&preview).unwrap();
+        let restored_key = restore.private_keys().unwrap().remove(0);
+        assert_eq!(restored_key.fingerprint, bob_key.fingerprint);
+        let restored_file = temp.path().join("restored.bin");
+        let unlock = |passphrase| save_if_ready(&restored_file, false, |output| {
+            restore.decrypt(Some(&ciphertext), None, Some(output), passphrase)
+        });
+        assert!(unlock("").unwrap().is_none());
+        assert!(unlock("bob-test-password").is_err());
+        assert!(!restored_file.exists());
+        unlock("backup-password").unwrap().unwrap();
+        assert_eq!(fs::read(&restored_file).unwrap(), file_contents);
 
         alice.run(&["key", "expire", "--cert", &alice_key.fingerprint, "--expiration", "7d"], None, None).unwrap();
         let revised = alice.list().unwrap().into_iter().find(|key| key.fingerprint==alice_key.fingerprint).unwrap();
         assert_ne!(revised.status, alice_key.status);
         let recovery = temp.path().join("recovery.pgp");
-        let name = format!("{}-revocation.pgp", bob_key.fingerprint);
-        save(&recovery, false, |output| bob.copy_recovery_revocation(&name, output)).unwrap();
-        assert!(!fs::read(&recovery).unwrap().is_empty());
-
-        let revoked = bob.run(&["key", "revoke", "--cert", &bob_key.fingerprint, "--reason", "compromised",
-            "--message", "", "--output", "-"], None, Some("bob-test-password")).unwrap();
-        assert!(!revoked.stdout.is_empty());
-        alice.run(&["cert", "import", "-"], Some(&revoked.stdout), None).unwrap();
+        save(&recovery, false, |output| bob.copy_recovery_revocation(&bob_key.fingerprint, output)).unwrap();
+        let preview = alice.preview_import_file(&recovery, ImportKind::Revocation).unwrap();
+        assert!(preview.includes_revocations && preview.summary.contains(&bob_key.fingerprint));
+        assert!(!alice.list().unwrap().into_iter().find(|key| key.fingerprint==bob_key.fingerprint).unwrap().is_revoked());
+        alice.import_preview(&preview).unwrap();
         let disabled = alice.list().unwrap().into_iter().find(|key| key.fingerprint==bob_key.fingerprint).unwrap();
         assert_eq!(disabled.encryption_block(), Some("Revoked"));
         let rejected = alice.encrypt(&recipient, None, Some(plaintext), None, None).unwrap_err();

@@ -26,6 +26,8 @@
 #include <QMainWindow>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -100,6 +102,61 @@ QPushButton* button(QBoxLayout* layout, const QString& name, QWidget* parent, Ca
     QObject::connect(control, &QPushButton::clicked, parent, std::move(callback));
     return control;
 }
+
+class ToolbarButton final : public QToolButton{
+public:
+    enum class Symbol{Refresh, Cog, Information};
+
+    ToolbarButton(Symbol symbol, const QString& name, QWidget* parent)
+        : QToolButton(parent), symbol_(symbol){
+        setFixedSize(30, 25);
+        setFocusPolicy(Qt::StrongFocus);
+        setToolTip(name);
+        setAccessibleName(name);
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override{
+        QToolButton::paintEvent(event);
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.translate(width()/2.0, height()/2.0);
+        const auto group = isEnabled() ? QPalette::Active : QPalette::Disabled;
+        const auto color = palette().color(group, QPalette::ButtonText);
+
+        if(symbol_==Symbol::Cog){
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(color);
+            painter.save();
+            for(int tooth = 0; tooth<8; ++tooth){
+                painter.drawRoundedRect(QRectF(-1.25, -7.5, 2.5, 3.4), 0.45, 0.45);
+                painter.rotate(45);
+            }
+            painter.restore();
+
+            QPainterPath ring;
+            ring.addEllipse(QPointF(), 5.8, 5.8);
+            ring.addEllipse(QPointF(), 2.6, 2.6);
+            painter.drawPath(ring);
+        }else if(symbol_==Symbol::Refresh){
+            painter.setPen(QPen(color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawArc(QRectF(-6, -6, 12, 12), 32*16, 300*16);
+            QPainterPath arrowhead;
+            arrowhead.moveTo(2, -3.2);
+            arrowhead.lineTo(5.1, -3.2);
+            arrowhead.lineTo(5.1, -6.3);
+            painter.drawPath(arrowhead);
+        }else{
+            painter.setPen(QPen(color, 1.4, Qt::SolidLine, Qt::RoundCap));
+            painter.drawEllipse(QPointF(), 6.5, 6.5);
+            painter.drawPoint(QPointF(0, -3.2));
+            painter.drawLine(QPointF(0, -0.5), QPointF(0, 3.3));
+        }
+    }
+
+private:
+    Symbol symbol_;
+};
 
 struct Field{
     QString label;
@@ -294,9 +351,16 @@ public:
         auto* actions = new QHBoxLayout(controls);
         actions->setContentsMargins(0, 0, 0, 0);
         actions->setSpacing(6);
-        refreshButton_ = button(actions, "Refresh keys", controls, [this]{refresh();});
+        const auto addToolbarButton = [this, actions, controls](ToolbarButton::Symbol symbol, const QString& name, auto activate){
+            auto* control = new ToolbarButton(symbol, name, controls);
+            connect(control, &QToolButton::clicked, this, std::move(activate));
+            actions->addWidget(control);
+            return control;
+        };
+        refreshButton_ = addToolbarButton(ToolbarButton::Symbol::Refresh, "Refresh keys", [this]{refresh();});
         refreshButton_->setShortcut(QKeySequence(Qt::Key_F5));
-        button(actions, "Settings…", controls, [this]{showSettings();});
+        addToolbarButton(ToolbarButton::Symbol::Cog, "Settings", [this]{showSettings();});
+        addToolbarButton(ToolbarButton::Symbol::Information, "About Sigil", [this]{showAbout();});
         tabs_->setCornerWidget(controls);
         outer->addWidget(tabs_, 1);
         addKeyTab(true);
@@ -381,6 +445,44 @@ private:
         }
         settings_.sync();
         statusBar()->showMessage("Settings saved.");
+    }
+
+    void showAbout(){
+        QDialog dialog(this);
+        dialog.setWindowTitle("About Sigil");
+        dialog.setMinimumWidth(520);
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* form = new QFormLayout;
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        const auto addField = [&](const QString& title, const QString& value){
+            auto* field = plainLabel(value, &dialog);
+            field->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+            field->setWordWrap(true);
+            form->addRow(title, field);
+            return field;
+        };
+        addField("Sigil version", QCoreApplication::applicationVersion());
+        auto* version = addField("Sequoia sq version", "Checking…");
+        auto* keyStore = addField("Secret key store", "Checking…");
+        auto* certStore = addField("Certificate store", "Checking…");
+        layout->addLayout(form);
+
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+
+        QFutureWatcher<pgp::SequoiaDetails> watcher;
+        connect(&watcher, &QFutureWatcher<pgp::SequoiaDetails>::finished, &dialog, [&watcher, version, keyStore, certStore]{
+            const auto details = watcher.result();
+            const auto showValue = [](QLabel* label, const rust::String& value){
+                label->setText(value.empty() ? QString("Unavailable") : toQt(value));
+            };
+            showValue(version, details.version);
+            showValue(keyStore, details.key_store);
+            showValue(certStore, details.certificate_store);
+        });
+        watcher.setFuture(QtConcurrent::run(pgp::sequoia_details));
+        dialog.exec();
     }
 
     template<typename T, typename Work, typename Complete>
@@ -1709,7 +1811,7 @@ private:
     }
 
     QTabWidget* tabs_ = nullptr;
-    QPushButton* refreshButton_ = nullptr;
+    ToolbarButton* refreshButton_ = nullptr;
     KeyTab personal_;
     KeyTab contacts_;
     QPlainTextEdit* notes_ = nullptr;
@@ -1726,6 +1828,7 @@ int pgp::runDesktop(){
     char* argv[] = {name, nullptr};
     QApplication app(argc, argv);
     app.setApplicationName(AppName);
+    app.setApplicationVersion(toQt(pgp::sigil_version()));
     app.setApplicationDisplayName(AppName);
     app.setDesktopFileName("org.pgptool.Sigil");
     app.setWindowIcon(QIcon::fromTheme("dialog-password"));

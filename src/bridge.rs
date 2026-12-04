@@ -65,6 +65,12 @@ mod ffi{
         details: String,
     }
 
+    struct SequoiaDetails{
+        version: String,
+        key_store: String,
+        certificate_store: String,
+    }
+
     unsafe extern "C++" {
         include!("src/desktop.h");
 
@@ -75,6 +81,8 @@ mod ffi{
     extern "Rust" {
         type ImportPreview;
 
+        fn sigil_version()-> String;
+        fn sequoia_details()-> SequoiaDetails;
         fn list_keys()-> Result<Vec<KeyEntry>>;
         fn inspect_key(fingerprint: &str)-> Result<String>;
         fn inspect_certifications(fingerprint: &str)-> Result<String>;
@@ -109,6 +117,17 @@ mod ffi{
 }
 
 pub use ffi::run_desktop;
+
+fn sigil_version()-> String{
+    env!("CARGO_PKG_VERSION").into()
+}
+
+fn sequoia_details()-> ffi::SequoiaDetails{
+    let sq = Sq::new();
+    let version = sq.version();
+    let (key_store, certificate_store) = sq.store_paths().unwrap_or_default();
+    ffi::SequoiaDetails{version, key_store, certificate_store}
+}
 
 fn list_keys()-> Result<Vec<ffi::KeyEntry>>{
     Ok(Sq::new().list()?.into_iter().map(|key| ffi::KeyEntry{
@@ -254,9 +273,8 @@ fn delete_key(fingerprint: &str, personal: bool)-> Result<()>{
 }
 
 fn save_recovery_revocation(fingerprint: &str, output: &ffi::OutputFile)-> Result<()>{
-    let filename = format!("{fingerprint}-revocation.pgp");
     save_output(output, None, |path| {
-        Sq::new().copy_recovery_revocation(&filename, Path::new(path))
+        Sq::new().copy_recovery_revocation(fingerprint, Path::new(path))
     })
 }
 
