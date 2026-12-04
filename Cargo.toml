@@ -3,6 +3,7 @@ name = "sigil"
 version = "0.1.0"
 edition = "2024"
 description = "Qt desktop frontend for Sequoia OpenPGP's sq command-line tool"
+license = "GPL-3.0-only"
 
 [dependencies]
 cxx = "1"

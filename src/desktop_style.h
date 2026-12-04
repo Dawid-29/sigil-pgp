@@ -7,11 +7,20 @@
 
 namespace pgp{
 
-inline void applyDesktopStyle(QApplication& app){
+inline void applyDesktopTheme(QApplication& app, const QString& theme){
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-    app.styleHints()->setColorScheme(Qt::ColorScheme::Dark);
+    const auto scheme = theme=="system" ? Qt::ColorScheme::Unknown
+        : theme=="light" ? Qt::ColorScheme::Light : Qt::ColorScheme::Dark;
+    app.styleHints()->setColorScheme(scheme);
 #endif
-    app.setStyle("Fusion");
+    if(theme=="system"){
+        app.setPalette(QPalette());
+        return;
+    }
+    if(theme=="light"){
+        app.setPalette(QPalette(QColor("#eeeeee"), QColor("#f5f5f5")));
+        return;
+    }
 
     QPalette palette;
     const QColor text("#eeeeee");

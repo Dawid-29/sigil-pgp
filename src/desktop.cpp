@@ -13,6 +13,7 @@
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFormLayout>
+#include <QFrame>
 #include <QFutureWatcher>
 #include <QGridLayout>
 #include <QHeaderView>
@@ -62,6 +63,10 @@ using pgp::Recipient;
 
 constexpr auto AppName = "Sigil";
 constexpr auto ExpiryDateFormat = "dd/MM/yyyy";
+constexpr auto ThemeSetting = "appearance/theme";
+constexpr auto DefaultTheme = "dark";
+constexpr int DefaultWindowWidth = 1020;
+constexpr int DefaultWindowHeight = 650;
 
 QString toQt(const rust::String& text){
     return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
@@ -101,12 +106,13 @@ struct Field{
     QString initial;
     bool password;
     QStringList options;
+    QStringList optionNotes;
     QDate date;
     bool noExpiry = false;
 
-    Field(QString label, QString initial = {}, bool password = false, QStringList options = {})
+    Field(QString label, QString initial = {}, bool password = false, QStringList options = {}, QStringList optionNotes = {})
         : label(std::move(label)), initial(std::move(initial)),
-          password(password), options(std::move(options)){}
+          password(password), options(std::move(options)), optionNotes(std::move(optionNotes)){}
 
     Field(QDate date, QString label, bool noExpiry = false)
         : label(std::move(label)), password(false), date(date), noExpiry(noExpiry){}
@@ -158,6 +164,30 @@ std::optional<QStringList> askForm(
             auto* picker = new QComboBox(&dialog);
             picker->addItems(field.options);
             form->addRow(field.label, picker);
+            if(!field.optionNotes.isEmpty()){
+                auto* note = new QLabel(&dialog);
+                note->setTextFormat(Qt::RichText);
+                note->setWordWrap(true);
+                note->setMargin(9);
+                note->setFrameShape(QFrame::StyledPanel);
+                note->setBackgroundRole(QPalette::Base);
+                note->setAutoFillBackground(true);
+                note->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+                form->addRow(note);
+                const auto updateNote = [note, notes = field.optionNotes, layout, &dialog](int index){
+                    const auto text = notes.value(index);
+                    note->setText(text);
+                    note->setVisible(!text.isEmpty());
+                    if(dialog.isVisible()){
+                        layout->activate();
+                        const int width = dialog.width();
+                        const int height = layout->totalHeightForWidth(width);
+                        dialog.resize(width, height>=0 ? height : dialog.sizeHint().height());
+                    }
+                };
+                QObject::connect(picker, &QComboBox::currentIndexChanged, note, updateNote);
+                updateNote(picker->currentIndex());
+            }
             values.emplace_back([picker]{return picker->currentText();});
         }else{
             auto* entry = new QLineEdit(field.initial, &dialog);
@@ -206,6 +236,15 @@ enum KeyColumn{
     KeyColumnCount,
 };
 
+void setDefaultKeyColumnWidths(QHeaderView* header){
+    const QFontMetrics fingerprintFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    header->resizeSection(NameColumn, 205);
+    header->resizeSection(CertificationColumn, 115);
+    header->resizeSection(ValidFromColumn, 110);
+    header->resizeSection(ValidToColumn, 160);
+    header->resizeSection(FingerprintColumn, fingerprintFont.horizontalAdvance(QString(40, '0')) + 24);
+}
+
 struct KeyTab{
     QTableWidget* table = nullptr;
     QLineEdit* search = nullptr;
@@ -241,8 +280,9 @@ QString tableName(const QString& identity){
 class Desktop final : public QMainWindow{
 public:
     Desktop(){
+        pgp::applyDesktopTheme(*qApp, settings_.value(ThemeSetting, DefaultTheme).toString());
         setWindowTitle(AppName);
-        resize(1020, 650);
+        resize(DefaultWindowWidth, DefaultWindowHeight);
         auto* central = new QWidget(this);
         auto* outer = new QVBoxLayout(central);
         outer->setContentsMargins(8, 8, 8, 4);
@@ -250,10 +290,14 @@ public:
 
         tabs_ = new QTabWidget(this);
         tabs_->setObjectName("workspaceTabs");
-        refreshButton_ = new QPushButton("Refresh keys", tabs_);
+        auto* controls = new QWidget(tabs_);
+        auto* actions = new QHBoxLayout(controls);
+        actions->setContentsMargins(0, 0, 0, 0);
+        actions->setSpacing(6);
+        refreshButton_ = button(actions, "Refresh keys", controls, [this]{refresh();});
         refreshButton_->setShortcut(QKeySequence(Qt::Key_F5));
-        connect(refreshButton_, &QPushButton::clicked, this, [this]{refresh();});
-        tabs_->setCornerWidget(refreshButton_);
+        button(actions, "Settings…", controls, [this]{showSettings();});
+        tabs_->setCornerWidget(controls);
         outer->addWidget(tabs_, 1);
         addKeyTab(true);
         addKeyTab(false);
@@ -285,14 +329,60 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override{
-        settings_.setValue("layout/window", saveGeometry());
-        settings_.setValue("layout/personalColumns", personal_.table->horizontalHeader()->saveState());
-        settings_.setValue("layout/contactColumns", contacts_.table->horizontalHeader()->saveState());
+        saveLayout();
         settings_.sync();
         QMainWindow::closeEvent(event);
     }
 
 private:
+    void saveLayout(){
+        settings_.setValue("layout/window", saveGeometry());
+        settings_.setValue("layout/personalColumns", personal_.table->horizontalHeader()->saveState());
+        settings_.setValue("layout/contactColumns", contacts_.table->horizontalHeader()->saveState());
+    }
+
+    void showSettings(){
+        QDialog dialog(this);
+        dialog.setWindowTitle("Settings");
+        dialog.setMinimumWidth(360);
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* form = new QFormLayout;
+        auto* theme = new QComboBox(&dialog);
+        theme->addItem("Dark", "dark");
+        theme->addItem("Light", "light");
+        theme->addItem("Follow system", "system");
+        theme->setCurrentIndex(std::max(0, theme->findData(settings_.value(ThemeSetting, DefaultTheme).toString())));
+        form->addRow("Theme", theme);
+        layout->addLayout(form);
+
+        auto* reset = new QCheckBox("Reset window size and key column widths", &dialog);
+        layout->addWidget(reset);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        if(dialog.exec()!=QDialog::Accepted){
+            return;
+        }
+
+        const auto selected = theme->currentData().toString();
+        if(selected!=settings_.value(ThemeSetting, DefaultTheme).toString()){
+            pgp::applyDesktopTheme(*qApp, selected);
+            settings_.setValue(ThemeSetting, selected);
+        }
+        if(reset->isChecked()){
+            if(isMaximized() || isFullScreen()){
+                showNormal();
+            }
+            resize(DefaultWindowWidth, DefaultWindowHeight);
+            setDefaultKeyColumnWidths(personal_.table->horizontalHeader());
+            setDefaultKeyColumnWidths(contacts_.table->horizontalHeader());
+            saveLayout();
+        }
+        settings_.sync();
+        statusBar()->showMessage("Settings saved.");
+    }
+
     template<typename T, typename Work, typename Complete>
     void runTask(Work work, Complete complete, bool refreshOnError = false,
         std::function<void(const QString&)> onError = {}){
@@ -504,12 +594,7 @@ private:
         auto* header = table->horizontalHeader();
         header->setSectionResizeMode(QHeaderView::Interactive);
         header->setStretchLastSection(false);
-        const QFontMetrics fingerprintFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-        header->resizeSection(NameColumn, 205);
-        header->resizeSection(CertificationColumn, 115);
-        header->resizeSection(ValidFromColumn, 110);
-        header->resizeSection(ValidToColumn, 160);
-        header->resizeSection(FingerprintColumn, fingerprintFont.horizontalAdvance(QString(40, '0')) + 24);
+        setDefaultKeyColumnWidths(header);
         header->restoreState(settings_.value(personal ? "layout/personalColumns" : "layout/contactColumns").toByteArray());
         header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         header->setHighlightSections(false);
@@ -788,12 +873,36 @@ private:
     }
 
     void newKey(){
-        const QString rsa = "RSA 4096";
-        const QString hybrid = "Post-quantum hybrid";
-        auto fields = askForm(this, "New personal key", "Generate",
-            "Post-quantum hybrid uses ML-DSA-87 + Ed448 and ML-KEM-1024 + X448. "
-            "Sharing these keys requires OpenPGP software with post-quantum support.", {
-            {"Name"}, {"Email address (optional)"}, {"Key type", {}, false, {"Curve25519 (recommended)", rsa, hybrid}},
+        struct ProfileChoice{
+            QString label;
+            KeyProfile profile;
+            QString note = {};
+        };
+        const auto hybridNote = [](const QString& signing, const QString& encryption){
+            return QString("<table cellspacing='0' cellpadding='0'>"
+                "<tr><td width='83'><b>Signing</b></td><td>%1</td></tr>"
+                "<tr><td><b>Encryption</b></td><td>%2</td></tr>"
+                "</table><p style='margin-top: 6px; margin-bottom: 0'>"
+                "Recipients need OpenPGP software with post-quantum support.</p>").arg(signing, encryption);
+        };
+        const std::vector<ProfileChoice> profiles{
+            {"Curve25519 (recommended)", KeyProfile::Curve25519},
+            {"NIST P-256", KeyProfile::NistP256},
+            {"NIST P-521", KeyProfile::NistP521},
+            {"RSA 4096", KeyProfile::Rsa4096},
+            {"Post-quantum hybrid", KeyProfile::PostQuantumHybrid,
+                hybridNote("ML-DSA-87 + Ed448", "ML-KEM-1024 + X448")},
+            {"Post-quantum hybrid (compact)", KeyProfile::PostQuantumHybridCompact,
+                hybridNote("ML-DSA-65 + Ed25519", "ML-KEM-768 + X25519")},
+        };
+        QStringList choices;
+        QStringList notes;
+        for(const auto& choice : profiles){
+            choices.append(choice.label);
+            notes.append(choice.note);
+        }
+        auto fields = askForm(this, "New personal key", "Generate", {}, {
+            {"Name"}, {"Email address (optional)"}, {"Key type", {}, false, choices, notes},
             {QDateTime::currentDateTimeUtc().date().addYears(3), "Expiry date (UTC)"},
             {"Passphrase (optional)", {}, true}, {"Confirm passphrase", {}, true},
         }, [](QDialog* dialog, const QStringList& fields){
@@ -819,14 +928,15 @@ private:
         if(!fields){
             return;
         }
-        auto profile = KeyProfile::Curve25519;
-        if((*fields)[2]==rsa){
-            profile = KeyProfile::Rsa4096;
-        }else if((*fields)[2]==hybrid){
-            profile = KeyProfile::PostQuantumHybrid;
+        const auto selected = std::find_if(profiles.begin(), profiles.end(), [&fields](const auto& choice){
+            return choice.label==(*fields)[2];
+        });
+        if(selected==profiles.end()){
+            showError("Choose a supported key type.");
+            return;
         }
         perform([name = toRust((*fields)[0]), email = toRust((*fields)[1]),
-            profile, expiry = toRust((*fields)[3]),
+            profile = selected->profile, expiry = toRust((*fields)[3]),
             password = toRust((*fields)[4])]{
                 pgp::generate_key(name, email, profile, expiry, password);
             }, "Personal key generated.", true);
@@ -1619,7 +1729,7 @@ int pgp::runDesktop(){
     app.setApplicationDisplayName(AppName);
     app.setDesktopFileName("org.pgptool.Sigil");
     app.setWindowIcon(QIcon::fromTheme("dialog-password"));
-    applyDesktopStyle(app);
+    app.setStyle("Fusion");
     Desktop window;
     window.show();
     window.refresh();

@@ -9,6 +9,9 @@ mod ffi{
         Curve25519,
         Rsa4096,
         PostQuantumHybrid,
+        NistP256,
+        NistP521,
+        PostQuantumHybridCompact,
     }
 
     enum ImportMode{
@@ -170,6 +173,9 @@ fn generate_key(name: &str, email: &str, profile: ffi::KeyProfile, expiry: &str,
         ffi::KeyProfile::Curve25519 => ("cv25519", "rfc4880"),
         ffi::KeyProfile::Rsa4096 => ("rsa4k", "rfc4880"),
         ffi::KeyProfile::PostQuantumHybrid => ("mldsa87-ed448", "rfc9580"),
+        ffi::KeyProfile::NistP256 => ("nistp256", "rfc4880"),
+        ffi::KeyProfile::NistP521 => ("nistp521", "rfc4880"),
+        ffi::KeyProfile::PostQuantumHybridCompact => ("mldsa65-ed25519", "rfc9580"),
         _ => return Err("Choose a supported key type.".into()),
     };
     Sq::new().generate(name.trim(), email.trim(), suite, format, expiry.trim(), password)

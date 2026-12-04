@@ -301,9 +301,14 @@ impl Sq{
         Ok(())
     }
 
-    pub fn generate(&self, name: &str, email: &str, suite: &str, profile: &str, expiry: &str, password: &str)-> Result<()>{
-        let mut args = vec!["key", "generate", "--own-key",
-            "--cipher-suite", suite, "--profile", profile, "--expiration", expiry];
+    pub fn generate(&self, name: &str, email: &str, key_type: &str, profile: &str, expiry: &str, password: &str)-> Result<()>{
+        let mut args = vec!["key", "generate", "--own-key", "--profile", profile, "--expiration", expiry];
+        // Sequoia exposes the NIST curves through its per-purpose algorithm options.
+        if matches!(key_type, "nistp256" | "nistp521"){
+            args.extend(["--signing-algorithm", key_type, "--encryption-algorithm", key_type]);
+        }else{
+            args.extend(["--cipher-suite", key_type]);
+        }
         let identity;
         if email.is_empty(){
             args.extend(["--name", name]);
@@ -1241,13 +1246,46 @@ mod tests{
     }
 
     #[test]
+    #[ignore = "requires a real sq 1.5+ installation and access to local sockets"]
+    fn nist_curves_can_sign_and_encrypt(){
+        let temporary = tempfile::tempdir().unwrap();
+        let plaintext = b"NIST curve OpenPGP round trip\x00\xff";
+        let password = "curve fixture passphrase";
+        for (key_type, identity) in [("nistp256", "NIST P-256"), ("nistp521", "NIST P-521")]{
+            let app = Sq{home: Some(temporary.path().join(key_type)), ..Sq::new()};
+            app.generate(identity, "", key_type, "rfc4880", "2y", password).unwrap();
+            let key = app.private_keys().unwrap().remove(0);
+            let details = app.inspect_certificate(&key.fingerprint).unwrap();
+            assert!(details.contains("Public-key algo: ECDSA") && details.contains("Public-key algo: ECDH"), "{details}");
+            let curves: Vec<_> = details.lines().filter_map(|line| line.trim().strip_prefix("Curve: ")).collect();
+            assert_eq!(curves, [identity; 4]);
+            let recipients = [(key.fingerprint.clone(), identity.to_owned())];
+            let ciphertext = app.encrypt(&recipients, None, Some(plaintext), None,
+                Some((&key.fingerprint, password))).unwrap().stdout;
+            let decrypted = app.decrypt(None, Some(&ciphertext), None, password).unwrap().unwrap();
+            assert_eq!(decrypted.stdout, plaintext);
+            assert!(String::from_utf8_lossy(&decrypted.stderr).contains("Authenticated signature made by"));
+        }
+    }
+
+    #[test]
     #[ignore = "requires sq 1.5+ with RFC 9980 support and access to local sockets"]
     fn post_quantum_profile(){
+        check_post_quantum_profile("mldsa87-ed448", "ML-DSA-87+Ed448", "ML-KEM-1024+X448");
+    }
+
+    #[test]
+    #[ignore = "requires sq 1.5+ with RFC 9980 support and access to local sockets"]
+    fn compact_post_quantum_profile(){
+        check_post_quantum_profile("mldsa65-ed25519", "ML-DSA-65+Ed25519", "ML-KEM-768+X25519");
+    }
+
+    fn check_post_quantum_profile(suite: &str, signing_algorithm: &str, encryption_algorithm: &str){
         let temp = tempfile::tempdir().unwrap();
         let owner = Sq{home: Some(temp.path().join("owner")), ..Sq::new()};
         let contact = Sq{home: Some(temp.path().join("contact")), ..Sq::new()};
         let restored = Sq{home: Some(temp.path().join("restored")), ..Sq::new()};
-        owner.generate("Hybrid User", "hybrid@example.org", "mldsa87-ed448", "rfc9580", "1y",
+        owner.generate("Hybrid User", "hybrid@example.org", suite, "rfc9580", "1y",
             "hybrid-test-password").unwrap();
         let key = owner.list().unwrap().into_iter().find(|key| key.personal).unwrap();
         assert_eq!(key.fingerprint.len(), 64);
@@ -1256,7 +1294,7 @@ mod tests{
         contact.run(&["cert", "import", "-"], Some(&certificate.stdout), None).unwrap();
         let details = contact.run(&["inspect", "--cert", &key.fingerprint], None, None).unwrap();
         let details = String::from_utf8_lossy(&details.stdout);
-        assert!(details.contains("ML-DSA-87+Ed448") && details.contains("ML-KEM-1024+X448"), "{details}");
+        assert!(details.contains(signing_algorithm) && details.contains(encryption_algorithm), "{details}");
         let identity = &key.identities[0].name;
         contact.run(&["pki", "link", "add", "--cert", &key.fingerprint, "--userid", identity], None, None).unwrap();
 
