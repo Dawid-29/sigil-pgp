@@ -1,0 +1,15 @@
+[package]
+name = "sigil"
+version = "0.1.0"
+edition = "2024"
+description = "Qt desktop frontend for Sequoia OpenPGP's sq command-line tool"
+
+[dependencies]
+cxx = "1"
+tempfile = "3"
+
+[build-dependencies]
+cxx-build = "1"
+
+[profile.dev]
+debug = 0
