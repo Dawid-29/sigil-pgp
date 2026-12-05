@@ -1,6 +1,6 @@
 [package]
 name = "sigil"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 edition = "2024"
 description = "Qt desktop frontend for Sequoia OpenPGP's sq command-line tool"
 license = "GPL-3.0-or-later"

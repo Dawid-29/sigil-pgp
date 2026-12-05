@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sequoia_directories::{Component, Home};
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::TempPath;
 
 mod imports;
 mod verification;
@@ -154,7 +154,11 @@ impl Sq{
             let error = command_error(&certificates);
             // sq 1.5 can panic while printing its final hint when the last
             // entry refers to a missing certificate. All rows are already printed.
-            if !(listing.contains(MISSING_CERTIFICATE) && error.contains("pki/output/concise_human_readable.rs")
+            #[cfg(windows)]
+            let diagnostic = error.replace('\\', "/");
+            #[cfg(not(windows))]
+            let diagnostic = &error;
+            if !(listing.contains(MISSING_CERTIFICATE) && diagnostic.contains("pki/output/concise_human_readable.rs")
                 && error.contains("have at least one")){
                 return Err(error);
             }
@@ -717,17 +721,47 @@ fn sq_program()-> PathBuf{
     PathBuf::from("sq")
 }
 
-fn password_file(password: &str)-> Result<NamedTempFile>{
+#[cfg(target_os = "linux")]
+struct PasswordFile{
+    _file: fs::File,
+    path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl PasswordFile{
+    fn path(&self)-> &Path{
+        &self.path
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+type PasswordFile = tempfile::NamedTempFile;
+
+fn password_file(password: &str)-> Result<PasswordFile>{
     if password.is_empty(){
         return Err("Enter a passphrase.".into());
     }
-    // Keep secrets in an owner-only file on a memory-backed filesystem on Fedora.
     #[cfg(target_os = "linux")]
-    let mut file = NamedTempFile::new_in("/dev/shm").map_err(|error| error.to_string())?;
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Unlink the owner-only file before writing any secret bytes. sq can still
+        // open the file through this process's descriptor while the handle is live.
+        let (mut file, name) = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o600))
+            .tempfile_in("/dev/shm").map_err(|error| error.to_string())?.into_parts();
+        name.close().map_err(|error| error.to_string())?;
+        file.write_all(password.as_bytes()).map_err(|error| error.to_string())?;
+        let path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()));
+        Ok(PasswordFile{_file: file, path})
+    }
     #[cfg(not(target_os = "linux"))]
-    let mut file = NamedTempFile::new().map_err(|error| error.to_string())?;
-    file.write_all(password.as_bytes()).map_err(|error| error.to_string())?;
-    Ok(file)
+    {
+        let mut file = PasswordFile::new().map_err(|error| error.to_string())?;
+        file.write_all(password.as_bytes()).map_err(|error| error.to_string())?;
+        Ok(file)
+    }
 }
 
 pub fn path_text(path: &Path)-> Result<&str>{
@@ -753,6 +787,11 @@ pub fn save_if_ready<T>(destination: &Path, replace: bool, operation: impl FnOnc
     let Some(value) = operation(&output)? else{
         return Ok(None);
     };
+    let metadata = output.symlink_metadata()
+        .map_err(|error| format!("Could not read the completed output: {error}"))?;
+    if !metadata.is_file(){
+        return Err("Sequoia did not produce a regular output file.".into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -940,6 +979,44 @@ mod tests{
         assert_eq!(fs::read(&destination).unwrap(), b"original");
         save(&destination, true, write_output).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn cancelled_or_non_file_output_is_never_published(){
+        let directory = tempfile::tempdir().unwrap();
+        let existing = directory.path().join("existing");
+        let new_file = directory.path().join("new");
+        fs::write(&existing, b"keep this output").unwrap();
+
+        let cancelled = save_if_ready::<()>(&existing, true, |staged| {
+            fs::write(staged, b"unfinished output").map_err(|error| error.to_string())?;
+            Ok(None)
+        });
+        assert_eq!(cancelled.unwrap(), None);
+        assert_eq!(fs::read(&existing).unwrap(), b"keep this output");
+        let non_file = save(&new_file, false, |staged| {
+            fs::create_dir(staged).map_err(|error| error.to_string())
+        });
+        assert_eq!(non_file.unwrap_err(), "Sequoia did not produce a regular output file.");
+        assert!(!new_file.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn passphrase_file_has_no_name_and_is_released_on_close(){
+        use std::os::unix::fs::PermissionsExt;
+
+        let password = password_file("fixture passphrase").unwrap();
+        let path = password.path();
+        let link = fs::read_link(path).unwrap();
+        assert!(link.starts_with("/dev/shm"));
+        assert!(link.as_os_str().as_encoded_bytes().ends_with(b" (deleted)"));
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(path).unwrap(), b"fixture passphrase");
+        let path = path.to_owned();
+        drop(password);
+        assert_ne!(fs::read_link(path).ok(), Some(link));
     }
 
     #[test]
