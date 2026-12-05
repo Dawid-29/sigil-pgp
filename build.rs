@@ -7,6 +7,12 @@ fn main(){
     for file in ["src/bridge.rs", "src/desktop.cpp", "src/desktop.h", "src/desktop_style.h"]{
         println!("cargo:rerun-if-changed={file}");
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref()==Ok("windows"){
+        println!("cargo:rerun-if-changed=src/sigil.rc");
+        println!("cargo:rerun-if-changed=src/sigil.ico");
+        embed_resource::compile("src/sigil.rc", embed_resource::NONE)
+            .manifest_required().expect("Could not embed Sigil's Windows icon.");
+    }
 
     let mut candidates = vec![OsString::from("qmake6"), OsString::from("qmake")];
     if let Some(qmake) = std::env::var_os("QMAKE"){

@@ -82,6 +82,7 @@ mod ffi{
         type ImportPreview;
 
         fn sigil_version()-> String;
+        fn sigil_icon()-> &'static [u8];
         fn sequoia_details()-> SequoiaDetails;
         fn list_keys()-> Result<Vec<KeyEntry>>;
         fn inspect_key(fingerprint: &str)-> Result<String>;
@@ -120,6 +121,10 @@ pub use ffi::run_desktop;
 
 fn sigil_version()-> String{
     env!("CARGO_PKG_VERSION").into()
+}
+
+fn sigil_icon()-> &'static [u8]{
+    include_bytes!("org.pgptool.Sigil.png")
 }
 
 fn sequoia_details()-> ffi::SequoiaDetails{

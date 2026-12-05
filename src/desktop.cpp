@@ -29,6 +29,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPlainTextEdit>
+#include <QPixmap>
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
@@ -1831,7 +1832,10 @@ int pgp::runDesktop(){
     app.setApplicationVersion(toQt(pgp::sigil_version()));
     app.setApplicationDisplayName(AppName);
     app.setDesktopFileName("org.pgptool.Sigil");
-    app.setWindowIcon(QIcon::fromTheme("dialog-password"));
+    const auto iconData = pgp::sigil_icon();
+    QPixmap icon;
+    icon.loadFromData(iconData.data(), static_cast<uint>(iconData.size()), "PNG");
+    app.setWindowIcon(QIcon(icon));
     app.setStyle("Fusion");
     Desktop window;
     window.show();
